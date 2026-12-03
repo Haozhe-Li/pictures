@@ -10,6 +10,7 @@ from typing import Literal, Optional, List
 from contextlib import asynccontextmanager
 
 from fastapi import (
+    BackgroundTasks,
     FastAPI,
     UploadFile,
     File,
@@ -47,6 +48,7 @@ from core.utils import process_image_for_embedding, save_as_webp
 from core.generate_description import description_generator
 from core.rewrite_collection import collection_writer
 from core.autocomplete import autocomplete_manager
+from core import analytics
 from core import gallery_collections as gc
 from core.taken_at import in_window, parse_day, to_taken_at
 from core.watermark import (
@@ -1149,6 +1151,7 @@ async def admin_delete_image(
         pipe.zrem("gallery:pool:explore", image_id)
         pipe.hdel("gallery:counters:click", image_id)
         pipe.hdel("gallery:counters:share", image_id)
+        analytics.forget_photo(pipe, image_id)
         await pipe.execute()
     except Exception as e:
         print(f"Warning: failed to clean Redis entries for {image_id}: {e}")
@@ -2252,17 +2255,50 @@ async def get_gallery(request: FeedRequest):
 class InteractRequest(BaseModel):
     image_id: uuid.UUID
     action_type: Literal["click", "share"]
+    # How a share happened: the link was copied, or the full-size photo was opened
+    method: Optional[Literal["copy_link", "original"]] = None
+    # Who did it (a keyed hash, a city, a device), from the frontend's server. Only used when the
+    # request carries the admin credentials, so a visitor cannot write analytics by calling this directly.
+    context: Optional[dict] = None
 
 
 INTERACTION_WEIGHTS = {"click": 2, "share": 4}
 
+optional_security = HTTPBasic(auto_error=False)
+
+
+def _is_admin(credentials: Optional[HTTPBasicCredentials]) -> bool:
+    """Whether these are the admin credentials; False (never an error) for none or wrong ones."""
+    expected_username = os.getenv("ADMIN_USERNAME")
+    expected_password = os.getenv("ADMIN_PASSWORD")
+    if not credentials or not expected_username or not expected_password:
+        return False
+    return secrets.compare_digest(
+        credentials.username.encode("utf-8"), expected_username.encode("utf-8")
+    ) & secrets.compare_digest(
+        credentials.password.encode("utf-8"), expected_password.encode("utf-8")
+    )
+
+
+async def _record_interaction(image_id: str, action: str, method: Optional[str], ctx: dict):
+    """Runs after the response is sent: analytics must never slow down or fail an interaction."""
+    try:
+        await analytics.record(redis_client, image_id, action, method, ctx)
+    except Exception as e:
+        print(f"Warning: could not record interaction analytics: {e}")
+
 
 @app.post("/interact")
-async def interact_image(request: InteractRequest):
+async def interact_image(
+    request: InteractRequest,
+    background: BackgroundTasks,
+    credentials: Optional[HTTPBasicCredentials] = Depends(optional_security),
+):
     """
     Interaction loop for tracking clicks and shares. This endpoint is public, so it only scores
     images already in the pool (which holds every ingested image): XX keeps it from adding members.
     An unknown id gets the same response, so this cannot be used to probe which ids exist.
+    The analytics record (who, from where) is written in the background, and only for known images.
     """
     try:
         image_id = str(request.image_id)
@@ -2275,6 +2311,9 @@ async def interact_image(request: InteractRequest):
         )
         if score is not None:
             await redis_client.hincrby(f"gallery:counters:{action}", image_id, 1)
+            ctx = analytics.clean_context(request.context) if _is_admin(credentials) else None
+            if ctx:
+                background.add_task(_record_interaction, image_id, action, request.method, ctx)
         return {"status": "success"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -2582,6 +2621,70 @@ async def admin_reset_pools(username: str = Depends(verify_credentials)):
     pipe.delete("gallery:counters:click", "gallery:counters:share")
     await pipe.execute()
     return {"status": "success", "photos": total}
+
+
+# --- Admin: analytics ---
+
+
+async def _titles(ids: List[str]) -> dict:
+    """Title and preview of each id Qdrant still has."""
+    points = await qdrant_wrapper.get_points([i for i in set(ids) if i and gc.is_canonical_uuid(i)])
+    return {str(p.id): p.payload or {} for p in points}
+
+
+@app.get("/admin/analytics/overview")
+async def admin_analytics_overview(
+    days: int = Query(30, ge=1, le=analytics.RETENTION_DAYS),
+    username: str = Depends(verify_credentials),
+):
+    """Clicks, shares and visitors over the last `days` UTC days: per day, top cities, top photos."""
+    data = await analytics.overview(redis_client, days)
+    payloads = await _titles([p["id"] for p in data["top_photos"]])
+    photos = []
+    for entry in data["top_photos"]:
+        payload = payloads.get(entry["id"])
+        if payload is None:  # deleted since
+            continue
+        photos.append({**entry, "title": payload.get("title"), "preview_url": payload.get("preview_url")})
+    data["top_photos"] = photos
+    return data
+
+
+@app.get("/admin/analytics/images/{image_id}")
+async def admin_analytics_image(image_id: str, username: str = Depends(verify_credentials)):
+    """Who interacted with one photo, from which cities, and what each did."""
+    if not gc.is_canonical_uuid(image_id):
+        raise HTTPException(status_code=400, detail="Not a photo id")
+    pipe = redis_client.pipeline(transaction=False)
+    pipe.hget("gallery:counters:click", image_id)
+    pipe.hget("gallery:counters:share", image_id)
+    clicks, shares = await pipe.execute()
+    data = await analytics.photo_detail(redis_client, image_id)
+    payload = (await _titles([image_id])).get(image_id)
+    return {
+        **data,
+        "title": payload.get("title") if payload else None,
+        "preview_url": payload.get("preview_url") if payload else None,
+        "in_library": payload is not None,
+        # Counted since the pools were last reset, whatever the retention window
+        "clicks_total": int(clicks or 0),
+        "shares_total": int(shares or 0),
+    }
+
+
+@app.get("/admin/analytics/visitors/{visitor}")
+async def admin_analytics_visitor(visitor: str, username: str = Depends(verify_credentials)):
+    """One anonymous visitor's trail across photos."""
+    if not analytics.is_visitor_id(visitor):
+        raise HTTPException(status_code=400, detail="Not a visitor id")
+    data = await analytics.visitor_journey(redis_client, visitor)
+    payloads = await _titles([e["image_id"] for e in data["events"]])
+    for event in data["events"]:
+        payload = payloads.get(event["image_id"])
+        event["title"] = payload.get("title") if payload else None
+        event["preview_url"] = payload.get("preview_url") if payload else None
+        event["in_library"] = payload is not None
+    return data
 
 
 @app.get("/health")
